@@ -7,32 +7,73 @@
 #include <thread>
 #include <functional>
 #include <utility>
+#include <atomic>
 
 // удобное определение для сокращения кода
 typedef std::function<void()> task_type;
 // тип указатель на функцию, которая является эталоном для функций задач
 typedef void (*FuncType) (std::vector<int>&, int, int);
-// пул потоков
 
-class ThreadPool {
+template<class T>
+class BlockedQueue {
 public:
-   // запуск
-   void start();
-   // остановка
-   void stop();
-   // проброс задач
-   void push_task(task_type task);
-   // функция входа для потока
-   void threadFunc();
+   void push(T item) {
+      std::lock_guard<std::mutex> l(m_locker);
+      // обычный потокобезопасный push
+      m_task_queue.push(item);
+      // делаем оповещение, чтобы поток, вызвавший
+      // pop проснулся и забрал элемент из очереди
+      m_notifier.notify_one();
+   }
+   // блокирующий метод получения элемента из очереди
+   void pop(T& item) {
+      std::unique_lock<std::mutex> l(m_locker);
+      if (m_task_queue.empty())
+         // ждем, пока вызовут push
+         m_notifier.wait(l, [this] {return !m_task_queue.empty(); });
+      item = m_task_queue.front();
+      m_task_queue.pop();
+   }
+   // неблокирующий метод получения элемента из очереди
+   // возвращает false, если очередь пуста
+   bool fast_pop(T& item) {
+      std::lock_guard<std::mutex> l(m_locker);
+      if (m_task_queue.empty())
+         // просто выходим
+         return false;
+      // забираем элемент
+      item = m_task_queue.front();
+      m_task_queue.pop();
+      return true;
+   }
 private:
-   // потоки
-   std::vector<std::thread> m_threads;
-   // поддержка синхронизации очереди
    std::mutex m_locker;
    // очередь задач
-   std::queue<task_type> m_task_queue;
-   // для синхронизации работы потоков
-   std::condition_variable m_event_holder;
-   // флаг для остановки работы потоков
-   volatile bool m_work{ false };
+   std::queue<T> m_task_queue;
+   // уведомитель
+   std::condition_variable m_notifier;
+};
+
+
+// пул потоков
+class ThreadPool {
+public:
+   ThreadPool();
+   // запуск:
+   void start();
+   // остановка:
+   void stop();
+   // проброс задач
+   void push_task(task_type);
+   // функция входа для потока
+   void threadFunc(int qindex);
+private:
+   // количество потоков
+   int m_thread_count;
+   // потоки
+   std::vector<std::thread> m_threads;
+   // очереди задач для потоков
+   std::vector<BlockedQueue<task_type>> m_thread_queues;
+   // для равномерного распределения задач
+   std::atomic<int> m_index{ 0 };
 };
